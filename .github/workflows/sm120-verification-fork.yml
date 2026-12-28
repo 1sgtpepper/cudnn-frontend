@@ -21,7 +21,7 @@ jobs:
           set -euo pipefail
           kernel=python/cudnn/sdpa/fwd/kernels/sm120/f16_general/kernel.py
           testfile=test/python/sdpa/frost/test_sdpa_fwd_paged_sorted_sm120.py
-          echo "a58b0b77cf9d8b1c032788ef7532aa1c56d655bd4a73a296f797079c677c3dbe  $kernel" | sha256sum -c -
+          echo "c1ebfa81d1952da8f8f3e0b9a6b0c6cfc5128fe51ae1026f0eab34225450529a  $kernel" | sha256sum -c -
           echo "5aed1fad9a34e65b72e012ee901f0e6c5621e49ed7644649ebea86c54208f9af  $testfile" | sha256sum -c -
           python -m pip install pre-commit==4.7.0
           python -m compileall -q "$kernel" "$testfile"
@@ -78,6 +78,8 @@ jobs:
           source /tmp/host/bin/activate
           export PYTHONPATH="$PWD/python"
           export LD_LIBRARY_PATH="/tmp/host/lib/python3.12/site-packages/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-}"
+          for ratio in 5 8; do
+          export GQA_RATIO="$ratio"
           export CUTE_DSL_DUMP_DIR="$(mktemp -d)"
           python - <<'PY'
           import os
@@ -88,12 +90,14 @@ jobs:
           from cudnn.sdpa.fwd.config_sm120 import TemplateParams
           root = Path("python/cudnn").resolve()
           assert Path(cudnn._compiled_module.__file__).resolve().parent == root
+          ratio = int(os.environ["GQA_RATIO"])
+          page, splits = (64, 15) if ratio == 5 else (16, 11)
           params = TemplateParams(dtype_qkv=DTYPE_BF16, dtype_o=DTYPE_BF16, q_tile=64, kv_tile=64,
-                                  pack_gqa=True, thd_varlen=True, has_sink=True, page_size=64,
-                                  window_right=0, bottom_right=True, seq_kv_lens_present=True, split_kv=15)
+                                  pack_gqa=True, thd_varlen=True, has_sink=True, page_size=page,
+                                  window_right=0, bottom_right=True, seq_kv_lens_present=True, split_kv=splits)
           mod = _load_sm120_kernel_module(None, params)
           assert Path(mod.__file__).resolve() == root / "sdpa/fwd/kernels/sm120/f16_general/kernel.py"
-          mod.compile((12, 0), b=8, qh=20, kh=4, sq=33, skv=1152, d_qk=128, d_v=128,
+          mod.compile((12, 0), b=8, qh=4 * ratio, kh=4, sq=33, skv=1152, d_qk=128, d_v=128,
                       has_lse=True, persistent_ctas=64, prepared=True)
           dump = Path(os.environ["CUTE_DSL_DUMP_DIR"])
           cubin, = dump.glob("*.cubin")
@@ -105,3 +109,4 @@ jobs:
           print("Verified setup, fallback, attention and combine in", cubin.name)
           PY
           cuobjdump -res-usage "$CUTE_DSL_DUMP_DIR"/*.cubin
+          done

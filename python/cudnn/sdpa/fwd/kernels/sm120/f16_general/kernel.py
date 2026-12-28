@@ -310,6 +310,9 @@ class SM120FusedMultiHeadAttentionForward:
         # contiguous slice of that tile's KV-tile range.  1 = off (folds away).
         self.split_kv = split_kv
         self.thd_split = thd_varlen and split_kv > 1
+        # A full packed tile has a power-of-two group size. Unsigned row
+        # division then lowers to a shift without signed floor corrections.
+        self.shift_rows = self.thd_split and self.page_size > 0 and self.has_sink and pack_gqa and not self.dead_rows
 
         # Warp roles
         if self.q_tile == 128:
@@ -470,6 +473,14 @@ class SM120FusedMultiHeadAttentionForward:
                     )
 
     @cute.jit
+    def _row_token(self, row):
+        # A CTA-local row is in [0, q_tile). Avoid the signed remainder
+        # corrections when obtaining the local token of a packed row.
+        if cutlass.const_expr(self.shift_rows):
+            return cutlass.Int32(cutlass.Uint32(row) // cutlass.Uint32(self.qh_per_kh))
+        return row // self.qh_per_kh
+
+    @cute.jit
     def load_q_tile(
         self,
         basic_params: SimpleNamespace,
@@ -502,7 +513,7 @@ class SM120FusedMultiHeadAttentionForward:
             )
             for i in cutlass.range_constexpr(4):
                 row_in_cta, col_in_cta = mma_offsets_in_cta[i]
-                cur_q_seq_idx = basic_params.q_seq_idx + (row_in_cta if cutlass.const_expr(not self.pack_gqa) else row_in_cta // self.qh_per_kh)
+                cur_q_seq_idx = basic_params.q_seq_idx + (row_in_cta if cutlass.const_expr(not self.pack_gqa) else self._row_token(row_in_cta))
                 load_idx = cur_q_seq_idx
                 if cutlass.const_expr(basic_params.mapped_rows is not None):
                     load_idx = basic_params.mapped_rows[i % 2]
@@ -511,6 +522,8 @@ class SM120FusedMultiHeadAttentionForward:
                     q_row_off = q_row_off + (row_in_cta % self.qh_per_kh) * basic_params.q_head_stride
                 q_packed = cutlass.Int32(0)
                 q_live = cur_q_seq_idx < basic_params.seqlen_q
+                if cutlass.const_expr(self.shift_rows and basic_params.mapped_rows is not None):
+                    q_live = load_idx >= 0
                 if cutlass.const_expr(self.dead_rows):
                     q_live = q_live and row_in_cta < self.live_rows
                 if q_live and col_in_cta < basic_params.head_dim_qk:
@@ -641,7 +654,7 @@ class SM120FusedMultiHeadAttentionForward:
 
             # Resolve mask bounds for this query row. ``valid_cols`` is an
             # exclusive upper bound; ``first_valid_col`` is inclusive.
-            q_position = basic_params.q_seq_idx + (q_row_in_cta if cutlass.const_expr(not self.pack_gqa) else q_row_in_cta // self.qh_per_kh)
+            q_position = basic_params.q_seq_idx + (q_row_in_cta if cutlass.const_expr(not self.pack_gqa) else self._row_token(q_row_in_cta))
             diagonal_offset = cutlass.Int32(0)
             if cutlass.const_expr(self.bottom_right):
                 diagonal_offset = basic_params.seqlen_k - basic_params.seqlen_q
@@ -1227,7 +1240,7 @@ class SM120FusedMultiHeadAttentionForward:
                 # In the epilogue, lanes 0..15 and 16..31 each write one
                 # half of the same sixteen rows. Read that layout once and
                 # broadcast the two MMA row indices to each four-lane group.
-                token = (q_warp_row0 + lane % 16) // self.qh_per_kh
+                token = self._row_token(q_warp_row0 + lane % 16)
                 mapped_store = q_seq_idx + token
                 # Only live rows have a destination. Retain that fact in the
                 # index so the epilogue does not need a second token map.
@@ -1450,7 +1463,7 @@ class SM120FusedMultiHeadAttentionForward:
                     lse_arr = cutlass.make_array_view(lse)
                     for row_half in cutlass.range_constexpr(2):
                         _lse_row_in_cta = q_warp_row0 + (lane // 4) + row_half * 8
-                        lse_q_idx = q_seq_idx + (_lse_row_in_cta if cutlass.const_expr(not self.pack_gqa) else _lse_row_in_cta // self.qh_per_kh)
+                        lse_q_idx = q_seq_idx + (_lse_row_in_cta if cutlass.const_expr(not self.pack_gqa) else self._row_token(_lse_row_in_cta))
                         _lse_head = q_head_base if cutlass.const_expr(not self.pack_gqa) else q_head_base + _lse_row_in_cta % self.qh_per_kh
                         lse_out = cutlass.Float32(row_lse[row_half])
                         # Split partials stay natural-log; the combine owns final base conversion.
@@ -1521,7 +1534,7 @@ class SM120FusedMultiHeadAttentionForward:
             store_row = lane_mod8 + ((lane_div8) % 2) * 8
             store_col = lane_div16 * 8
             _store_row_in_cta = q_warp_row0 + store_row
-            store_q_seq_idx = q_seq_idx + (_store_row_in_cta if cutlass.const_expr(not self.pack_gqa) else _store_row_in_cta // self.qh_per_kh)
+            store_q_seq_idx = q_seq_idx + (_store_row_in_cta if cutlass.const_expr(not self.pack_gqa) else self._row_token(_store_row_in_cta))
             store_idx = store_q_seq_idx
             if cutlass.const_expr(mapped_store is not None):
                 store_idx = mapped_store
@@ -1612,7 +1625,18 @@ class SM120FusedMultiHeadAttentionForward:
         # The compact list below has one slot per request per split.
         # Keep the ordinary schedule when a request needs several Q tiles.
         compact = cute.arch.vote_ballot_sync(size > 0)
-        short_only = cutlass.Int32(cute.arch.popc(compact)) * heads == cutlass.Int32(meta[4 * nb + 2])
+        short_count = cutlass.Int32(cute.arch.popc(compact))
+        short_only = short_count * heads == cutlass.Int32(meta[4 * nb + 2])
+        # If even the two shortest requests cannot share a Q tile, packing
+        # fragments can disrupt page locality for very little work saved.
+        # Count requests that fit beside the shortest, including itself.
+        shortest = cutlass.Int32(self.tile_tokens)
+        if size > 0:
+            shortest = size
+        for i in cutlass.range_constexpr(5):
+            shortest = cute.math.min(shortest, cute.arch.shuffle_sync_bfly(shortest, 1 << i))
+        fits = cute.arch.vote_ballot_sync((size > 0) & (size + shortest <= self.tile_tokens))
+        can_pack = short_only & (cute.arch.popc(fits) >= 2)
         b = warp
         while b < nb:
             # Rank the request and count its preceding tokens together.
@@ -1646,7 +1670,7 @@ class SM120FusedMultiHeadAttentionForward:
             na = cutlass.Int32(meta[nb + a + 1]) - prior
             nr = cutlass.Int32(meta[nb + r + 1]) - start
             limit = cutlass.Int32(0)
-            if (na > 0) & (nr > 0) & (na <= self.tile_tokens) & (nr <= self.tile_tokens):
+            if can_pack & (na > 0) & (nr > 0) & (na <= self.tile_tokens) & (nr <= self.tile_tokens):
                 phys0 = thd_row_origin(origins, specs, 0, a, q_stride, prior)
                 phys1 = thd_row_origin(origins, specs, 0, r, q_stride, start)
                 if phys1 - phys0 == cutlass.Int64(start - prior):
@@ -1733,7 +1757,8 @@ class SM120FusedMultiHeadAttentionForward:
             if lane >= (1 << i):
                 upto += prev
         if tid == 31:
-            groups[0] = upto if short_only else cutlass.Int32(0)
+            # Keep the ordinary unit order when compaction saved no claims.
+            groups[0] = upto if can_pack & (upto < short_count * self.split_kv) else cutlass.Int32(0)
         split = warp
         while split < self.split_kv:
             stop = cute.arch.shuffle_sync(upto, split)
