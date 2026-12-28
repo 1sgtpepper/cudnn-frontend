@@ -1,0 +1,107 @@
+name: SM120 paged THD host checks
+on:
+  push:
+    branches: [test-sm120-paged-thd-d36-fc91914]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == '1sgtpepper/cudnn-frontend'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Check candidate files and repository hooks
+        run: |
+          set -euo pipefail
+          kernel=python/cudnn/sdpa/fwd/kernels/sm120/f16_general/kernel.py
+          testfile=test/python/sdpa/frost/test_sdpa_fwd_paged_sorted_sm120.py
+          echo "cc5f17e1e957d78968e2c685fc230e7f0318ace85a7489b35afd2da158679445  $kernel" | sha256sum -c -
+          echo "5946d19a09874b38a9c281d4ae6a404b6defbdabfb6d50e60dd9d5d010c77e56  $testfile" | sha256sum -c -
+          python -m pip install pre-commit==4.7.0
+          python -m compileall -q "$kernel" "$testfile"
+          pre-commit run --files "$kernel" "$testfile"
+          git diff --exit-code
+  compile:
+    if: github.repository == '1sgtpepper/cudnn-frontend'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: nvidia/cuda:13.2.1-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      CUTE_DSL_ARCH: sm_120a
+      CUDNN_FRONTEND_DISABLE_COMPILED_CACHE: "1"
+      CUTE_DSL_KEEP_PTX: "1"
+      CUTE_DSL_KEEP_CUBIN: "1"
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install host toolchain
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates git build-essential python3-venv python3-dev
+          python3 -m venv /tmp/host
+          /tmp/host/bin/pip install --no-cache-dir cmake==4.5.1 ninja==1.13.2 nanobind==3.1.0 \
+            nvidia-cudnn-cu13==9.26.0.51 'nvidia-cutlass-dsl[cu13]==4.8.1' apache-tvm-ffi==0.1.12
+          /tmp/host/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.10.0+cpu
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build the native extension from this tree
+        run: |
+          set -euo pipefail
+          source /tmp/host/bin/activate
+          git clone --quiet --branch v1.3 --depth 1 https://github.com/dmlc/dlpack.git /tmp/dlpack
+          test "$(git -C /tmp/dlpack rev-parse HEAD)" = 84d107bf416c6bab9ae68ad285876600d230490d
+          export CUDNN_PATH="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia/cudnn")')"
+          export CUDAToolkit_ROOT=/usr/local/cuda
+          cmake -S . -B /tmp/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPython_EXECUTABLE="$(command -v python)" \
+            -DCUDNN_FRONTEND_BUILD_PYTHON_BINDINGS=ON -DCUDNN_FRONTEND_BUILD_SAMPLES=OFF \
+            -DCUDNN_FRONTEND_BUILD_TESTS=OFF -DCUDNN_FRONTEND_FETCH_PYBINDS_IN_CMAKE=OFF \
+            -Dnanobind_DIR="$(python -m nanobind --cmake_dir)" \
+            -DCUDNN_FRONTEND_KEEP_PYBINDS_IN_BINARY_DIR=OFF -DFETCHCONTENT_SOURCE_DIR_DLPACK=/tmp/dlpack \
+            -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/python/cudnn"
+          cmake --build /tmp/build --target _compiled_module -j 2
+          sha256sum python/cudnn/_compiled_module*.so
+      - name: Verify SM120 code generation without launching CUDA kernels
+        run: |
+          set -euo pipefail
+          source /tmp/host/bin/activate
+          export PYTHONPATH="$PWD/python"
+          export LD_LIBRARY_PATH="/tmp/host/lib/python3.12/site-packages/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-}"
+          export CUTE_DSL_DUMP_DIR="$(mktemp -d)"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import cudnn
+          from cudnn.frost.tile_dsl.constants import DTYPE_BF16
+          from cudnn.sdpa.fwd.api_dsl import _load_sm120_kernel_module
+          from cudnn.sdpa.fwd.config_sm120 import TemplateParams
+          root = Path("python/cudnn").resolve()
+          assert Path(cudnn._compiled_module.__file__).resolve().parent == root
+          params = TemplateParams(dtype_qkv=DTYPE_BF16, dtype_o=DTYPE_BF16, q_tile=64, kv_tile=64,
+                                  pack_gqa=True, thd_varlen=True, has_sink=True, page_size=64,
+                                  window_right=0, bottom_right=True, seq_kv_lens_present=True, split_kv=15)
+          mod = _load_sm120_kernel_module(None, params)
+          assert Path(mod.__file__).resolve() == root / "sdpa/fwd/kernels/sm120/f16_general/kernel.py"
+          mod.compile((12, 0), b=8, qh=20, kh=4, sq=33, skv=1152, d_qk=128, d_v=128,
+                      has_lse=True, persistent_ctas=64, prepared=True)
+          dump = Path(os.environ["CUTE_DSL_DUMP_DIR"])
+          cubin, = dump.glob("*.cubin")
+          assert cubin.stat().st_size > 0
+          ptx, = dump.glob("*.ptx")
+          names = [s for s in ptx.read_text().splitlines() if s.startswith(".visible .entry ")]
+          for stage in ("_group_pages", "build_thd_meta_kernel", "f16_general_kernel", "_combine_packed_kernel"):
+              assert any(stage in name for name in names), (stage, names)
+          print("Verified setup, fallback, attention and combine in", cubin.name)
+          PY
+          cuobjdump -res-usage "$CUTE_DSL_DUMP_DIR"/*.cubin
