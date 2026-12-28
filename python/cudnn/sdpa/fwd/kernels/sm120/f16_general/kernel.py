@@ -1612,7 +1612,18 @@ class SM120FusedMultiHeadAttentionForward:
         # The compact list below has one slot per request per split.
         # Keep the ordinary schedule when a request needs several Q tiles.
         compact = cute.arch.vote_ballot_sync(size > 0)
-        short_only = cutlass.Int32(cute.arch.popc(compact)) * heads == cutlass.Int32(meta[4 * nb + 2])
+        short_count = cutlass.Int32(cute.arch.popc(compact))
+        short_only = short_count * heads == cutlass.Int32(meta[4 * nb + 2])
+        # If even the two shortest requests cannot share a Q tile, packing
+        # fragments can disrupt page locality for very little work saved.
+        # Count requests that fit beside the shortest, including itself.
+        shortest = cutlass.Int32(self.tile_tokens)
+        if size > 0:
+            shortest = size
+        for i in cutlass.range_constexpr(5):
+            shortest = cute.math.min(shortest, cute.arch.shuffle_sync_bfly(shortest, 1 << i))
+        fits = cute.arch.vote_ballot_sync((size > 0) & (size + shortest <= self.tile_tokens))
+        can_pack = short_only & (cute.arch.popc(fits) >= 2)
         b = warp
         while b < nb:
             # Rank the request and count its preceding tokens together.
@@ -1646,7 +1657,7 @@ class SM120FusedMultiHeadAttentionForward:
             na = cutlass.Int32(meta[nb + a + 1]) - prior
             nr = cutlass.Int32(meta[nb + r + 1]) - start
             limit = cutlass.Int32(0)
-            if (na > 0) & (nr > 0) & (na <= self.tile_tokens) & (nr <= self.tile_tokens):
+            if can_pack & (na > 0) & (nr > 0) & (na <= self.tile_tokens) & (nr <= self.tile_tokens):
                 phys0 = thd_row_origin(origins, specs, 0, a, q_stride, prior)
                 phys1 = thd_row_origin(origins, specs, 0, r, q_stride, start)
                 if phys1 - phys0 == cutlass.Int64(start - prior):
@@ -1733,7 +1744,8 @@ class SM120FusedMultiHeadAttentionForward:
             if lane >= (1 << i):
                 upto += prev
         if tid == 31:
-            groups[0] = upto if short_only else cutlass.Int32(0)
+            # Keep the ordinary unit order when compaction saved no claims.
+            groups[0] = upto if can_pack & (upto < short_count * self.split_kv) else cutlass.Int32(0)
         split = warp
         while split < self.split_kv:
             stop = cute.arch.shuffle_sync(upto, split)
