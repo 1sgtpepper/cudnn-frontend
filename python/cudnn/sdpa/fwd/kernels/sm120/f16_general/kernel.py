@@ -73,6 +73,7 @@ from cudnn.frost.tile_dsl.mma import mma_m16n8k16_f32
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor
 from cudnn.sdpa.fwd.kernels.thd_helpers import (
     build_thd_meta_kernel,
+    write_thd_small_batch_meta,
     sanitize_v_tail,
     thd_claim_next,
     THD_BATCH_OF_WORK_META_WORDS,
@@ -502,7 +503,10 @@ class SM120FusedMultiHeadAttentionForward:
             for i in cutlass.range_constexpr(4):
                 row_in_cta, col_in_cta = mma_offsets_in_cta[i]
                 cur_q_seq_idx = basic_params.q_seq_idx + (row_in_cta if cutlass.const_expr(not self.pack_gqa) else row_in_cta // self.qh_per_kh)
-                q_row_off = cur_q_seq_idx * basic_params.q_seq_stride
+                load_idx = cur_q_seq_idx
+                if cutlass.const_expr(basic_params.mapped_rows is not None):
+                    load_idx = basic_params.mapped_rows[i % 2]
+                q_row_off = load_idx * basic_params.q_seq_stride
                 if cutlass.const_expr(self.pack_gqa and self.qh_per_kh != 1):
                     q_row_off = q_row_off + (row_in_cta % self.qh_per_kh) * basic_params.q_head_stride
                 q_packed = cutlass.Int32(0)
@@ -961,6 +965,8 @@ class SM120FusedMultiHeadAttentionForward:
         thd_origins=None,
         thd_origin_specs: cutlass.Constexpr = None,
         consume_scratch=None,
+        group_rows=None,
+        row_map=None,
         bias=None,
         score_scale=None,
         q_bits=None,
@@ -1027,6 +1033,16 @@ class SM120FusedMultiHeadAttentionForward:
                 stats_row_base = thd_row_origin(thd_origins, thd_origin_specs, 4, batch_idx, stats_stride, stats_row_base)
 
         head_dim_qk = q.shape[3]
+        if cutlass.const_expr(group_rows is not None):
+            if group_rows > 0:
+                # The physical Q origin has a constant displacement from the
+                # compact token index throughout this group. Split partials
+                # and their LSE always use the compact index.
+                q_row_base -= o_row_base
+                o_row_base = cutlass.Int32(0)
+                stats_row_base = cutlass.Int32(0)
+                seqlen_q = group_rows & 255
+
         head_dim_v = v.shape[3]
         # ENVELOPE flags (static shapes): actual dim < compile-time tile means
         # the TMA loads must zero-fill the pad columns via per-chunk copies.
@@ -1205,6 +1221,19 @@ class SM120FusedMultiHeadAttentionForward:
             lane_mod8 = lane % 8
             lane_div16 = lane // 16
 
+            mapped_rows = None
+            if cutlass.const_expr(row_map is not None):
+                mapped_rows = cutlass.Array(cutlass.Int32, 3, alignment=4)
+                # Each lane reads two MMA rows and stores one row in the
+                # shared-memory epilogue's layout. Reuse the read indices for LSE.
+                for i in cutlass.range_constexpr(3):
+                    local = q_warp_row0 + (lane // 4 + i * 8 if cutlass.const_expr(i < 2) else lane % 16)
+                    token = local // self.qh_per_kh
+                    absolute = q_seq_idx + token
+                    if (group_rows > 0) & (token < seqlen_q):
+                        absolute = cutlass.Int32(row_map[1 + 32 * self.split_kv + (group_rows >> 8) + token])
+                    mapped_rows[i] = absolute
+
             # Per-lane row_max and row_sum for online softmax. Each lane owns
             # two Q rows: lane//4 and lane//4 + 8 within this compute warp.
             row_max = cutlass.Array(cutlass.Float32, 2, alignment=16)
@@ -1230,6 +1259,7 @@ class SM120FusedMultiHeadAttentionForward:
                 seqlen_k=seqlen_k,
                 head_dim_qk=head_dim_qk,
                 q_ptr=q_ptr,
+                mapped_rows=mapped_rows,
                 batch_idx=batch_idx,
                 head_idx=head_idx,
                 q_seq_idx=q_seq_idx,
@@ -1433,6 +1463,8 @@ class SM120FusedMultiHeadAttentionForward:
                                 lse_row_live = lse_row_live and _lse_row_in_cta < self.live_rows
                             if lse_row_live:
                                 if cutlass.const_expr(self.thd_split):
+                                    if cutlass.const_expr(mapped_rows is not None):
+                                        lse_q_idx = mapped_rows[row_half]
                                     lse_arr[o_batch_idx, _lse_head, stats_row_base + lse_q_idx] = lse_out
                                 elif cutlass.const_expr(self.thd_lse_padded):
                                     # per-batch padded Stats (B, H, s_max), no ragged offsets
@@ -1484,6 +1516,9 @@ class SM120FusedMultiHeadAttentionForward:
             store_col = lane_div16 * 8
             _store_row_in_cta = q_warp_row0 + store_row
             store_q_seq_idx = q_seq_idx + (_store_row_in_cta if cutlass.const_expr(not self.pack_gqa) else _store_row_in_cta // self.qh_per_kh)
+            store_idx = store_q_seq_idx
+            if cutlass.const_expr(mapped_rows is not None):
+                store_idx = mapped_rows[2]
             store_head_off = o_head_off
             if cutlass.const_expr(self.pack_gqa and self.qh_per_kh != 1):
                 store_head_off = store_head_off + (_store_row_in_cta % self.qh_per_kh) * o_head_stride
@@ -1497,7 +1532,7 @@ class SM120FusedMultiHeadAttentionForward:
                     if cutlass.const_expr(self.dead_rows):
                         store_row_live = store_row_live and _store_row_in_cta < self.live_rows
                     if store_row_live and store_col_in_cta < head_dim_v:
-                        gO_ptr = o_ptr + store_head_off + store_q_seq_idx * o_seq_stride + store_col_in_cta
+                        gO_ptr = o_ptr + store_head_off + store_idx * o_seq_stride + store_col_in_cta
                         sO_ptr = sO.data_ptr() + (compute_warp_idx * (self.pv_d_frags // 2) + d_frag_pair) * (16 * 16) + lane * 8
                         gO_ptr.store(sO_ptr.load(count=8, alignment=16), alignment=16)
                 else:
@@ -1505,7 +1540,7 @@ class SM120FusedMultiHeadAttentionForward:
                     if cutlass.const_expr(self.dead_rows):
                         store_row_live = store_row_live and _store_row_in_cta < self.live_rows
                     if store_row_live and store_col_in_cta < head_dim_v:
-                        gO_ptr = o_ptr + store_head_off + store_q_seq_idx * o_seq_stride + store_col_in_cta
+                        gO_ptr = o_ptr + store_head_off + store_idx * o_seq_stride + store_col_in_cta
                         if store_q_seq_idx < seqlen_q:
                             sO_ptr = sO.data_ptr() + (compute_warp_idx * (self.pv_d_frags // 2) + d_frag_pair) * (16 * 16) + lane * 8
                             gO_ptr.store(sO_ptr.load(count=8, alignment=16), alignment=16)
@@ -1528,6 +1563,179 @@ class SM120FusedMultiHeadAttentionForward:
         return tiles_loaded
 
     @cute.kernel
+    def _group_pages(
+        self,
+        groups,
+        meta_tensor,
+        q_lengths,
+        k_lengths,
+        form: cutlass.Int32,
+        heads: cutlass.Int32,
+        ctas: cutlass.Int32,
+        table_k,
+        table_v,
+        q_stride: cutlass.Int64,
+        origins,
+        specs: cutlass.Constexpr,
+    ):
+        # Sort short requests by KV tile count without reordering the caller's
+        # tensors. Within each equal split we can now pack rows across unrelated
+        # requests. A single token permutation serves every split and head.
+        tid, _, _ = cute.arch.thread_idx()
+        lane, warp = tid % 32, tid // 32
+        meta = cutlass.make_array_view(meta_tensor)
+        nb = cutlass.Int32(THD_BATCH_OF_WORK_META_WORDS(meta_tensor.shape[0]))
+        common = cutlass.Array(cutlass.Int32, 32, space=cutlass.AddressSpace.smem, alignment=16)
+        if warp == 0:
+            write_thd_small_batch_meta(
+                meta, cutlass.make_array_view(q_lengths), cutlass.make_array_view(k_lengths), form, nb, heads, cutlass.Int32(self.tile_tokens), ctas, lane, 1
+            )
+        cute.arch.barrier()
+        order = cutlass.Array(cutlass.Int32, 32, space=cutlass.AddressSpace.smem, alignment=16)
+        offsets = cutlass.Array(cutlass.Int32, 32, space=cutlass.AddressSpace.smem, alignment=16)
+        key = cutlass.Int32(2147483647)
+        size = cutlass.Int32(0)
+        if lane < nb:
+            size = cutlass.Int32(meta[nb + lane + 1]) - cutlass.Int32(meta[nb + lane])
+            if (size > 0) & (size <= self.tile_tokens):
+                key = ceil_div(cutlass.Int32(meta[lane]), self.kv_tile)
+            else:
+                size = cutlass.Int32(0)
+        # The compact list below has one slot per request per split.
+        # Keep the ordinary schedule when a request needs several Q tiles.
+        compact = cute.arch.vote_ballot_sync(size > 0)
+        short_only = cutlass.Int32(cute.arch.popc(compact)) * heads == cutlass.Int32(meta[4 * nb + 2])
+        b = warp
+        while b < nb:
+            # Rank the request and count its preceding tokens together.
+            # The input index breaks ties, including ineligible requests.
+            other = cute.arch.shuffle_sync(key, b)
+            before = (key < other) | ((key == other) & (lane < b))
+            rank = cutlass.Int32(cute.arch.popc(cute.arch.vote_ballot_sync(before)))
+            pos = cutlass.Int32(0)
+            if before:
+                pos = size
+            for i in cutlass.range_constexpr(5):
+                pos += cute.arch.shuffle_sync_bfly(pos, 1 << i)
+            if lane == 0:
+                order[rank] = b
+                offsets[rank] = pos
+            # Only eligible short requests contribute to the permutation.
+            # Long requests retain their original schedule and coordinates.
+            n = cute.arch.shuffle_sync(size, b)
+            j = lane
+            while j < n:
+                groups[1 + 32 * self.split_kv + pos + j] = cutlass.Int32(meta[nb + b]) + j
+                j += 32
+            b += THD_SETUP_THREADS // 32
+        cute.arch.barrier()
+        b = warp + 1
+        while b < nb:
+            a = order[b - 1]
+            r = order[b]
+            prior = cutlass.Int32(meta[nb + a])
+            start = cutlass.Int32(meta[nb + r])
+            na = cutlass.Int32(meta[nb + a + 1]) - prior
+            nr = cutlass.Int32(meta[nb + r + 1]) - start
+            limit = cutlass.Int32(0)
+            if (na > 0) & (nr > 0) & (na <= self.tile_tokens) & (nr <= self.tile_tokens):
+                phys0 = thd_row_origin(origins, specs, 0, a, q_stride, prior)
+                phys1 = thd_row_origin(origins, specs, 0, r, q_stride, start)
+                if phys1 - phys0 == cutlass.Int64(start - prior):
+                    limit = cute.math.min(cutlass.Int32(meta[a]), cutlass.Int32(meta[r])) // self.page_size
+            # Only fully matching, live pages count. Stop after the first
+            # mismatching warp of pages. A later match cannot bridge a gap.
+            pos = cutlass.Int32(0)
+            while pos < limit:
+                col = pos + lane
+                mismatch = cutlass.Int32(0)
+                if col < limit:
+                    mismatch = cutlass.Int32((table_k[r, col] != table_k[a, col]) | (table_v[r, col] != table_v[a, col]))
+                bad = cutlass.Int32(cute.arch.vote_ballot_sync(mismatch != 0))
+                if bad != 0:
+                    limit = pos + 31 - cutlass.Int32(cute.arch.clz(bad & -bad))
+                pos += 32
+            if lane == 0:
+                common[b] = (limit * self.page_size) // self.kv_tile
+            b += THD_SETUP_THREADS // 32
+        if tid == 0:
+            common[0] = cutlass.Int32(0)
+        cute.arch.barrier()
+
+        # Within each split, a lane represents a sorted request. A run can cover
+        # several Q tiles. Each tile is owned by the request containing its
+        # first token. First compact within each split, then concatenate
+        # split lists in index order. All heads share the resulting schedule.
+        slots = cutlass.Array(cutlass.Int32, 32 * self.split_kv, space=cutlass.AddressSpace.smem, alignment=16)
+        counts = cutlass.Array(cutlass.Int32, 32, space=cutlass.AddressSpace.smem, alignment=16)
+        start = cutlass.Int32(0)
+        end = cutlass.Int32(0)
+        length = cutlass.Int32(0)
+        shared = cutlass.Int32(0)
+        request = cutlass.Int32(0)
+        if lane < nb:
+            request = order[lane]
+            start = offsets[lane]
+            end = start + (cutlass.Int32(meta[nb + request + 1]) - cutlass.Int32(meta[nb + request]))
+            length = cutlass.Int32(meta[request])
+            shared = common[lane]
+        tiles = ceil_div(length, self.kv_tile)
+        per = tiles // self.split_kv
+        rem = tiles % self.split_kv
+        split = warp
+        while split < self.split_kv:
+            lo = split * per + cute.math.min(split, rem)
+            hi = lo + per + cutlass.Int32(split < rem)
+            prior_lo = cute.arch.shuffle_sync_up(lo, offset=1, mask_and_clamp=0)
+            prior_hi = cute.arch.shuffle_sync_up(hi, offset=1, mask_and_clamp=0)
+            prior_len = cute.arch.shuffle_sync_up(length, offset=1, mask_and_clamp=0)
+            visible = cute.math.min(length, prior_len) - self.tile_tokens
+            match = (hi > lo) & (lo == prior_lo) & (hi == prior_hi) & (hi <= shared) & (hi <= visible // self.kv_tile)
+            heads_mask = cutlass.Int32(cute.arch.vote_ballot_sync(~match))
+            lower = cutlass.Int32(cute.arch.lanemask_lt()) | (cutlass.Int32(1) << lane)
+            first = 31 - cutlass.Int32(cute.arch.clz(heads_mask & lower))
+            later = heads_mask & ~lower
+            last = cutlass.Int32(31)
+            if later != 0:
+                last = 30 - cutlass.Int32(cute.arch.clz(later & -later))
+            base = cute.arch.shuffle_sync(start, first)
+            stop = cute.arch.shuffle_sync(end, last)
+            keep = (lane < nb) & (end > start)
+            rows = cutlass.Int32(0)
+            if first != last:
+                shift = (self.tile_tokens - (start - base) % self.tile_tokens) % self.tile_tokens
+                keep = shift < end - start
+                if keep:
+                    rows = ((start + shift) << 8) | cute.math.min(cutlass.Int32(self.tile_tokens), stop - start - shift)
+            mask = cute.arch.vote_ballot_sync(keep)
+            if lane == 0:
+                counts[split] = cutlass.Int32(cute.arch.popc(mask))
+            if keep:
+                # 5 split bits, 5 request bits, 11 for the position in at
+                # most 32 * 64 short tokens, and 8 for length (0 = identity).
+                rank = cutlass.Int32(cute.arch.popc(mask & cute.arch.lanemask_lt()))
+                slots[split * 32 + rank] = (split << 24) | (request << 19) | rows
+            split += THD_SETUP_THREADS // 32
+        cute.arch.barrier()
+        upto = cutlass.Int32(0)
+        if lane < self.split_kv:
+            upto = counts[lane]
+        for i in cutlass.range_constexpr(5):
+            prev = cute.arch.shuffle_sync_up(upto, offset=1 << i, mask_and_clamp=0)
+            if lane >= (1 << i):
+                upto += prev
+        if tid == 31:
+            groups[0] = upto if short_only else cutlass.Int32(0)
+        split = warp
+        while split < self.split_kv:
+            stop = cute.arch.shuffle_sync(upto, split)
+            if lane < counts[split]:
+                groups[1 + stop - counts[split] + lane] = slots[split * 32 + lane]
+            split += THD_SETUP_THREADS // 32
+
+    _group_pages.set_name_prefix("cudnn")
+
+    @cute.kernel
     def kernel(
         self,
         q: cute.Tensor,
@@ -1542,6 +1750,7 @@ class SM120FusedMultiHeadAttentionForward:
         tma_v_desc: Optional[cutlass.GridConstant[cuda.TensorMap]],
         softmax_scale_log2: cutlass.Float32,
         n_q_tiles: cutlass.Int32,
+        groups,
         block_table,
         block_table_v,
         thd_origins=None,
@@ -1644,20 +1853,42 @@ class SM120FusedMultiHeadAttentionForward:
             # A split claims (unit, split) pairs, unit-major, so the splits of one
             # unit run side by side on the same Q rows.
             _total = _live * cutlass.Int32(self.split_kv) if cutlass.const_expr(self.split_kv > 1) else _live
+            _heads = cutlass.Int32(q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2])
+            _listed = cutlass.Int32(0)
+            if cutlass.const_expr(groups is not None):
+                if _nb <= 32:
+                    _listed = cutlass.Int32(groups[0])
+                    if _listed > 0:
+                        _total = _listed * _heads
             while _uid < _total:
-                _unit = _uid
                 _split = cutlass.Int32(0)
-                if cutlass.const_expr(self.split_kv > 1):
-                    _unit = _uid // cutlass.Int32(self.split_kv)
-                    _split = _uid - _unit * cutlass.Int32(self.split_kv)
-                _qt, _b, _h = thd_decode_unit_prefix(
-                    _meta,
-                    cutlass.Int32(_nb),
-                    _unit,
-                    cutlass.Int32(q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2]),
-                    cutlass.Int32(self.tile_tokens),
-                    self.is_causal,
-                )
+                _qt = cutlass.Int32(0)
+                _b = cutlass.Int32(0)
+                _h = cutlass.Int32(0)
+                _rows = None
+                if cutlass.const_expr(groups is not None):
+                    _rows = cutlass.Int32(0)
+                if _listed > 0:
+                    if cutlass.const_expr(groups is not None):
+                        idx = _uid // _heads
+                        _h = _uid - idx * _heads
+                        desc = cutlass.Int32(groups[1 + idx])
+                        _split = desc >> 24
+                        _b = (desc >> 19) & 31
+                        _rows = desc & 0x7FFFF
+                else:
+                    _unit = _uid
+                    if cutlass.const_expr(self.split_kv > 1):
+                        _unit = _uid // cutlass.Int32(self.split_kv)
+                        _split = _uid - _unit * cutlass.Int32(self.split_kv)
+                    _qt, _b, _h = thd_decode_unit_prefix(
+                        _meta,
+                        cutlass.Int32(_nb),
+                        _unit,
+                        _heads,
+                        cutlass.Int32(self.tile_tokens),
+                        self.is_causal,
+                    )
                 _phase = _phase + self._run_unit(
                     q,
                     k,
@@ -1688,6 +1919,8 @@ class SM120FusedMultiHeadAttentionForward:
                     thd_origins=thd_origins,
                     thd_origin_specs=thd_origin_specs,
                     consume_scratch=consume_scratch,
+                    group_rows=_rows,
+                    row_map=groups,
                     bias=bias,
                     score_scale=score_scale,
                     q_bits=q_bits,
@@ -1952,21 +2185,67 @@ class SM120FusedMultiHeadAttentionForward:
         # entries retain their compile-time batch. Device readers already derive
         # the same batch from this layout, so setup and consumers stay in step.
         thd_batch = THD_BATCH_OF_WORK_META_WORDS(seq_kv_lens.shape[0]) if cutlass.const_expr(prepared and self.thd_varlen) else self.thd_batch
+        groups = None
+        # These are all plan-time facts. A long short-circuit chain here
+        # expands exponentially in the CuTe DSL AST preprocessor.
+        share = all(
+            (
+                prepared,
+                self.thd_split,
+                self.split_kv <= 32,
+                self.page_size > 0,
+                self.pack_gqa,
+                self.qh_per_kh >= 2,
+                head_dim_v >= 64,
+                self.has_sink,
+                self.is_causal,
+                self.bottom_right,
+                self.window_size_left is None,
+                bias is None,
+            )
+        )
+        if cutlass.const_expr(share):
+            # Four bytes are reserved per split output element. Half storage
+            # leaves at least 64 words per token per split (GQA >= 2,
+            # V width >= 64). One count, 32 words per split and one per
+            # short token fit even when the packed capacity is one.
+            ptr = cute.recast_ptr(o.iterator + cutlass.Int64(o.stride[0]) * self.split_kv, dtype=cutlass.Int32)
+            groups = cute.make_tensor(ptr, cute.make_layout((cutlass.Int64(o.stride[0]) * self.split_kv // 2,), stride=(1,)))
         if cutlass.const_expr(self.thd_varlen):
-            # Build the [kv|cu_q|cu_k|remap|live|ctr] metadata buffer DEVICE-side
-            # from the caller's length tensors (no host cumsum, no H2D — issue
-            # #552); the main kernel launched after it on this stream reads it.
-            build_thd_meta_kernel(
-                seq_kv_lens,
-                thd_q_lens,
-                thd_kv_lens,
-                thd_lens_form,
-                cutlass.Int32(thd_batch),
-                cutlass.Int32(q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2]),
-                cutlass.Int32(self.tile_tokens),
-                thd_n_ctas,
-                True,  # work_prefix: the unit decode binary-searches the prefix (THD_WORK_META_WORDS(B) metadata)
-            ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
+            fused = cutlass.Int32(0)
+            if cutlass.const_expr(share):
+                fused = cutlass.Int32(thd_batch <= 32)
+            if fused != 0:
+                if cutlass.const_expr(share):
+                    self._group_pages(
+                        groups,
+                        seq_kv_lens,
+                        thd_q_lens,
+                        thd_kv_lens,
+                        thd_lens_form,
+                        cutlass.Int32(q.shape[2] // self.qh_per_kh),
+                        thd_n_ctas,
+                        block_table,
+                        block_table_v,
+                        cutlass.Int64(q.stride[1]),
+                        thd_origins,
+                        thd_origin_specs,
+                    ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
+            else:
+                # Build the [kv|cu_q|cu_k|remap|live|ctr] metadata buffer DEVICE-side
+                # from the caller's length tensors (no host cumsum, no H2D — issue
+                # #552); the main kernel launched after it on this stream reads it.
+                build_thd_meta_kernel(
+                    seq_kv_lens,
+                    thd_q_lens,
+                    thd_kv_lens,
+                    thd_lens_form,
+                    cutlass.Int32(thd_batch),
+                    cutlass.Int32(q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2]),
+                    cutlass.Int32(self.tile_tokens),
+                    thd_n_ctas,
+                    True,  # work_prefix: the unit decode binary-searches the prefix (THD_WORK_META_WORDS(B) metadata)
+                ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
         # Grid geometry. THD: ceil(max_seq_q / tile_tokens) tiles per sequence over the
         # REAL batch count (the packed view's batch mode is 1); tiles past a shorter
         # sequence's length drain without work. NOTE thd_max_sq is a __call__
@@ -2003,6 +2282,7 @@ class SM120FusedMultiHeadAttentionForward:
             tma_v_desc,
             softmax_scale_log2,
             cutlass.Int32(n_q_tiles),
+            groups,
             block_table,
             block_table_v,
             thd_origins=thd_origins,
