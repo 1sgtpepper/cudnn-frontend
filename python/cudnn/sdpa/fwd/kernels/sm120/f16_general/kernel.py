@@ -310,6 +310,9 @@ class SM120FusedMultiHeadAttentionForward:
         # contiguous slice of that tile's KV-tile range.  1 = off (folds away).
         self.split_kv = split_kv
         self.thd_split = thd_varlen and split_kv > 1
+        # A full packed tile has a power-of-two group size. Unsigned row
+        # division then lowers to a shift without signed floor corrections.
+        self.shift_rows = self.thd_split and self.page_size > 0 and self.has_sink and pack_gqa and not self.dead_rows
 
         # Warp roles
         if self.q_tile == 128:
@@ -470,6 +473,14 @@ class SM120FusedMultiHeadAttentionForward:
                     )
 
     @cute.jit
+    def _row_token(self, row):
+        # A CTA-local row is in [0, q_tile). Avoid the signed remainder
+        # corrections when obtaining the local token of a packed row.
+        if cutlass.const_expr(self.shift_rows):
+            return cutlass.Int32(cutlass.Uint32(row) // cutlass.Uint32(self.qh_per_kh))
+        return row // self.qh_per_kh
+
+    @cute.jit
     def load_q_tile(
         self,
         basic_params: SimpleNamespace,
@@ -502,7 +513,7 @@ class SM120FusedMultiHeadAttentionForward:
             )
             for i in cutlass.range_constexpr(4):
                 row_in_cta, col_in_cta = mma_offsets_in_cta[i]
-                cur_q_seq_idx = basic_params.q_seq_idx + (row_in_cta if cutlass.const_expr(not self.pack_gqa) else row_in_cta // self.qh_per_kh)
+                cur_q_seq_idx = basic_params.q_seq_idx + (row_in_cta if cutlass.const_expr(not self.pack_gqa) else self._row_token(row_in_cta))
                 load_idx = cur_q_seq_idx
                 if cutlass.const_expr(basic_params.mapped_rows is not None):
                     load_idx = basic_params.mapped_rows[i % 2]
@@ -511,6 +522,8 @@ class SM120FusedMultiHeadAttentionForward:
                     q_row_off = q_row_off + (row_in_cta % self.qh_per_kh) * basic_params.q_head_stride
                 q_packed = cutlass.Int32(0)
                 q_live = cur_q_seq_idx < basic_params.seqlen_q
+                if cutlass.const_expr(self.shift_rows and basic_params.mapped_rows is not None):
+                    q_live = load_idx >= 0
                 if cutlass.const_expr(self.dead_rows):
                     q_live = q_live and row_in_cta < self.live_rows
                 if q_live and col_in_cta < basic_params.head_dim_qk:
@@ -641,7 +654,7 @@ class SM120FusedMultiHeadAttentionForward:
 
             # Resolve mask bounds for this query row. ``valid_cols`` is an
             # exclusive upper bound; ``first_valid_col`` is inclusive.
-            q_position = basic_params.q_seq_idx + (q_row_in_cta if cutlass.const_expr(not self.pack_gqa) else q_row_in_cta // self.qh_per_kh)
+            q_position = basic_params.q_seq_idx + (q_row_in_cta if cutlass.const_expr(not self.pack_gqa) else self._row_token(q_row_in_cta))
             diagonal_offset = cutlass.Int32(0)
             if cutlass.const_expr(self.bottom_right):
                 diagonal_offset = basic_params.seqlen_k - basic_params.seqlen_q
@@ -1227,7 +1240,7 @@ class SM120FusedMultiHeadAttentionForward:
                 # In the epilogue, lanes 0..15 and 16..31 each write one
                 # half of the same sixteen rows. Read that layout once and
                 # broadcast the two MMA row indices to each four-lane group.
-                token = (q_warp_row0 + lane % 16) // self.qh_per_kh
+                token = self._row_token(q_warp_row0 + lane % 16)
                 mapped_store = q_seq_idx + token
                 # Only live rows have a destination. Retain that fact in the
                 # index so the epilogue does not need a second token map.
@@ -1450,7 +1463,7 @@ class SM120FusedMultiHeadAttentionForward:
                     lse_arr = cutlass.make_array_view(lse)
                     for row_half in cutlass.range_constexpr(2):
                         _lse_row_in_cta = q_warp_row0 + (lane // 4) + row_half * 8
-                        lse_q_idx = q_seq_idx + (_lse_row_in_cta if cutlass.const_expr(not self.pack_gqa) else _lse_row_in_cta // self.qh_per_kh)
+                        lse_q_idx = q_seq_idx + (_lse_row_in_cta if cutlass.const_expr(not self.pack_gqa) else self._row_token(_lse_row_in_cta))
                         _lse_head = q_head_base if cutlass.const_expr(not self.pack_gqa) else q_head_base + _lse_row_in_cta % self.qh_per_kh
                         lse_out = cutlass.Float32(row_lse[row_half])
                         # Split partials stay natural-log; the combine owns final base conversion.
@@ -1521,7 +1534,7 @@ class SM120FusedMultiHeadAttentionForward:
             store_row = lane_mod8 + ((lane_div8) % 2) * 8
             store_col = lane_div16 * 8
             _store_row_in_cta = q_warp_row0 + store_row
-            store_q_seq_idx = q_seq_idx + (_store_row_in_cta if cutlass.const_expr(not self.pack_gqa) else _store_row_in_cta // self.qh_per_kh)
+            store_q_seq_idx = q_seq_idx + (_store_row_in_cta if cutlass.const_expr(not self.pack_gqa) else self._row_token(_store_row_in_cta))
             store_idx = store_q_seq_idx
             if cutlass.const_expr(mapped_store is not None):
                 store_idx = mapped_store
