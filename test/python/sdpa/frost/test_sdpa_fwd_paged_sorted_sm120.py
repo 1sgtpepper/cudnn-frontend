@@ -75,7 +75,7 @@ def _check_interleaved_fixture(q_lengths, kv_lengths, groups, tile_m, tile_n, q_
         assert len(visible_matches) >= splits - 1
 
 
-def test_frost_sm120_paged_thd_split_sorted_capture():
+def test_frost_sm120_paged_thd_split_sorted_capture(cudnn_handle):
     """Reorder shared requests, remap K/V independently, and replay with changed lengths and origins."""
     from cudnn.engines.manifest import engines_for
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
@@ -146,11 +146,11 @@ def test_frost_sm120_paged_thd_split_sorted_capture():
     groups = [0, 1, 0, 1, 0, 1, 0, 1]
     _check_interleaved_fixture(q_lengths, kv_lengths, groups, tile_m, tile_n, h // kh, splits)
     install(q_lengths, kv_lengths, groups, gaps)
-    handle = cudnn.create_handle()
+    handle = cudnn_handle
+    stream = torch.cuda.ExternalStream(cudnn.get_stream(handle))
     capture = torch.cuda.CUDAGraph()
     try:
         current = torch.cuda.current_stream()
-        cudnn.set_stream(handle=handle, stream=current.cuda_stream)
         bf, fp = cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
         g = cudnn.pygraph(io_data_type=bf, intermediate_data_type=fp, compute_data_type=fp, handle=handle)
         dims = [b, h, max_q, d]
@@ -208,14 +208,12 @@ def test_frost_sm120_paged_thd_split_sorted_capture():
             assert (observed_stats[~live_stats] == 777).all(), "Stats wrote into a gap"
             return {"o": torch.cat(outputs), "stats": torch.cat(lses)}
 
-        g.execute(pack, workspace, handle=handle)
-        torch.cuda.synchronize()
-        stream = torch.cuda.Stream()
         stream.wait_stream(current)
-        cudnn.set_stream(handle=handle, stream=stream.cuda_stream)
+        with torch.cuda.stream(stream):
+            g.execute(pack, workspace, handle=handle)
+        stream.synchronize()
         with torch.cuda.graph(capture, stream=stream):
             g.execute(pack, workspace, handle=handle)
-        cudnn.set_stream(handle=handle, stream=current.cuda_stream)
         current.wait_stream(stream)
 
         cases = [
@@ -226,6 +224,7 @@ def test_frost_sm120_paged_thd_split_sorted_capture():
             ("faults", "v"),
         ]
         baseline = None
+        shared_claims = None
         for mode, changed in cases:
             state = install(q_lengths, kv_lengths, groups, gaps, mode, changed)
             results = []
@@ -236,7 +235,14 @@ def test_frost_sm120_paged_thd_split_sorted_capture():
                 capture.replay()
                 results.append(check(state, q_lengths))
             assert_bitwise(results[1], results[0], "CUDA graph replay")
+            # The persistent grid starts its claim counter at the same CTA
+            # count on every replay. Its final value advances once per unit.
+            # Cloning the pages keeps all values but removes physical sharing.
+            claims = int(workspace.view(torch.int32)[4 * b + 3])
+            if mode == "clones":
+                assert claims > shared_claims, "shared pages did not reduce the number of claimed units"
             if baseline is None:
+                shared_claims = claims
                 baseline = results[0]
             elif changed is None:
                 assert_bitwise(results[0], baseline, "shared versus physically distinct identical pages")
@@ -260,4 +266,3 @@ def test_frost_sm120_paged_thd_split_sorted_capture():
         assert_bitwise(results[1], results[0], "changed metadata replay")
     finally:
         capture.reset()
-        cudnn.destroy_handle(handle)

@@ -22,7 +22,7 @@ jobs:
           kernel=python/cudnn/sdpa/fwd/kernels/sm120/f16_general/kernel.py
           testfile=test/python/sdpa/frost/test_sdpa_fwd_paged_sorted_sm120.py
           echo "a58b0b77cf9d8b1c032788ef7532aa1c56d655bd4a73a296f797079c677c3dbe  $kernel" | sha256sum -c -
-          echo "5946d19a09874b38a9c281d4ae6a404b6defbdabfb6d50e60dd9d5d010c77e56  $testfile" | sha256sum -c -
+          echo "5aed1fad9a34e65b72e012ee901f0e6c5621e49ed7644649ebea86c54208f9af  $testfile" | sha256sum -c -
           python -m pip install pre-commit==4.7.0
           python -m compileall -q "$kernel" "$testfile"
           pre-commit run --files "$kernel" "$testfile"
