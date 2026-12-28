@@ -21,7 +21,7 @@ jobs:
           set -euo pipefail
           kernel=python/cudnn/sdpa/fwd/kernels/sm120/f16_general/kernel.py
           testfile=test/python/sdpa/frost/test_sdpa_fwd_paged_sorted_sm120.py
-          echo "cc5f17e1e957d78968e2c685fc230e7f0318ace85a7489b35afd2da158679445  $kernel" | sha256sum -c -
+          echo "a58b0b77cf9d8b1c032788ef7532aa1c56d655bd4a73a296f797079c677c3dbe  $kernel" | sha256sum -c -
           echo "5946d19a09874b38a9c281d4ae6a404b6defbdabfb6d50e60dd9d5d010c77e56  $testfile" | sha256sum -c -
           python -m pip install pre-commit==4.7.0
           python -m compileall -q "$kernel" "$testfile"

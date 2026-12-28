@@ -1222,17 +1222,22 @@ class SM120FusedMultiHeadAttentionForward:
             lane_div16 = lane // 16
 
             mapped_rows = None
+            mapped_store = None
             if cutlass.const_expr(row_map is not None):
-                mapped_rows = cutlass.Array(cutlass.Int32, 3, alignment=4)
-                # Each lane reads two MMA rows and stores one row in the
-                # shared-memory epilogue's layout. Reuse the read indices for LSE.
-                for i in cutlass.range_constexpr(3):
-                    local = q_warp_row0 + (lane // 4 + i * 8 if cutlass.const_expr(i < 2) else lane % 16)
-                    token = local // self.qh_per_kh
-                    absolute = q_seq_idx + token
-                    if (group_rows > 0) & (token < seqlen_q):
-                        absolute = cutlass.Int32(row_map[1 + 32 * self.split_kv + (group_rows >> 8) + token])
-                    mapped_rows[i] = absolute
+                # In the epilogue, lanes 0..15 and 16..31 each write one
+                # half of the same sixteen rows. Read that layout once and
+                # broadcast the two MMA row indices to each four-lane group.
+                token = (q_warp_row0 + lane % 16) // self.qh_per_kh
+                mapped_store = q_seq_idx + token
+                # Only live rows have a destination. Retain that fact in the
+                # index so the epilogue does not need a second token map.
+                if mapped_store >= seqlen_q:
+                    mapped_store = cutlass.Int32(-1)
+                elif group_rows > 0:
+                    mapped_store = cutlass.Int32(row_map[1 + 32 * self.split_kv + (group_rows >> 8) + token])
+                mapped_rows = cutlass.Array(cutlass.Int32, 2, alignment=4)
+                for i in cutlass.range_constexpr(2):
+                    mapped_rows[i] = cute.arch.shuffle_sync(mapped_store, lane // 4 + i * 8)
 
             # Per-lane row_max and row_sum for online softmax. Each lane owns
             # two Q rows: lane//4 and lane//4 + 8 within this compute warp.
@@ -1459,12 +1464,13 @@ class SM120FusedMultiHeadAttentionForward:
                             # NEXT sequence — never written, and there is no
                             # padded region to trim.
                             lse_row_live = lse_q_idx < seqlen_q
+                            if cutlass.const_expr(mapped_rows is not None):
+                                lse_q_idx = mapped_rows[row_half]
+                                lse_row_live = lse_q_idx >= 0
                             if cutlass.const_expr(self.dead_rows):
                                 lse_row_live = lse_row_live and _lse_row_in_cta < self.live_rows
                             if lse_row_live:
                                 if cutlass.const_expr(self.thd_split):
-                                    if cutlass.const_expr(mapped_rows is not None):
-                                        lse_q_idx = mapped_rows[row_half]
                                     lse_arr[o_batch_idx, _lse_head, stats_row_base + lse_q_idx] = lse_out
                                 elif cutlass.const_expr(self.thd_lse_padded):
                                     # per-batch padded Stats (B, H, s_max), no ragged offsets
@@ -1517,8 +1523,8 @@ class SM120FusedMultiHeadAttentionForward:
             _store_row_in_cta = q_warp_row0 + store_row
             store_q_seq_idx = q_seq_idx + (_store_row_in_cta if cutlass.const_expr(not self.pack_gqa) else _store_row_in_cta // self.qh_per_kh)
             store_idx = store_q_seq_idx
-            if cutlass.const_expr(mapped_rows is not None):
-                store_idx = mapped_rows[2]
+            if cutlass.const_expr(mapped_store is not None):
+                store_idx = mapped_store
             store_head_off = o_head_off
             if cutlass.const_expr(self.pack_gqa and self.qh_per_kh != 1):
                 store_head_off = store_head_off + (_store_row_in_cta % self.qh_per_kh) * o_head_stride
@@ -1529,6 +1535,8 @@ class SM120FusedMultiHeadAttentionForward:
                     # the NEXT sequence's tokens — no store, and never the
                     # dense path's zero-fill.
                     store_row_live = store_q_seq_idx < seqlen_q
+                    if cutlass.const_expr(mapped_store is not None):
+                        store_row_live = mapped_store >= 0
                     if cutlass.const_expr(self.dead_rows):
                         store_row_live = store_row_live and _store_row_in_cta < self.live_rows
                     if store_row_live and store_col_in_cta < head_dim_v:
